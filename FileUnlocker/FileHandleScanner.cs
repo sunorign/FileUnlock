@@ -25,7 +25,7 @@ public static class FileHandleScanner
     private static readonly IntPtr _currentProcessHandle = NativeMethods.GetCurrentProcess();
 
     // DOS 路径到设备路径的映射缓存（如 "C:" -> "\Device\HarddiskVolume3"）
-    private static Dictionary<string, string>? _dosDeviceMap;
+    internal static Dictionary<string, string>? _dosDeviceMap;
     private static readonly object _dosDeviceLock = new();
 
     /// <summary>
@@ -38,7 +38,7 @@ public static class FileHandleScanner
     {
         Program.Log($"[Scanner] 开始扫描, targetPath='{targetPath}'");
         var result = new List<ProcessHandleInfo>();
-        var seenProcessIds = new HashSet<int>();
+        var seenProcessPaths = new HashSet<(int, string)>();
 
         string normalizedTargetPath = Path.GetFullPath(targetPath)
             .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -169,11 +169,12 @@ public static class FileHandleScanner
                         if (!IsFileMatch(dosPath, normalizedTargetPath, targetIsDirectory))
                             continue;
 
-                        // 去重
-                        if (seenProcessIds.Contains(processId))
+                        // 去重：按 (PID, 文件路径) 去重
+                        string dedupKey = dosPath.ToLowerInvariant();
+                        if (seenProcessPaths.Contains((processId, dedupKey)))
                             continue;
 
-                        seenProcessIds.Add(processId);
+                        seenProcessPaths.Add((processId, dedupKey));
 
                         Program.Log($"[Scanner] 匹配成功! PID={processId}, 路径='{dosPath}'");
 
@@ -210,7 +211,7 @@ public static class FileHandleScanner
     /// 初始化 DOS 设备路径映射表。
     /// 例如: "C:" -> "\Device\HarddiskVolume3"
     /// </summary>
-    private static void EnsureDosDeviceMap()
+    internal static void EnsureDosDeviceMap()
     {
         lock (_dosDeviceLock)
         {
@@ -238,6 +239,12 @@ public static class FileHandleScanner
                 }
                 catch { }
             }
+
+            // 网络重定向设备映射：\Device\Mup\server\share → \\server\share
+            _dosDeviceMap["\\Device\\Mup"] = "\\\\";
+            _dosDeviceMap["\\Device\\LanmanRedirector"] = "\\\\";
+            _dosDeviceMap["\\Device\\WinDfs"] = "\\\\";
+            Program.Log("[Scanner] 已添加网络重定向设备映射 (Mup, LanmanRedirector, WinDfs)");
         }
     }
 
@@ -245,7 +252,7 @@ public static class FileHandleScanner
     /// 将内核设备路径转为 DOS 路径。
     /// 例如: \Device\HarddiskVolume3\Work\file.txt -> C:\Work\file.txt
     /// </summary>
-    private static string? NormalizeToDosPath(string path)
+    internal static string? NormalizeToDosPath(string path)
     {
         if (string.IsNullOrEmpty(path))
             return null;
@@ -256,6 +263,10 @@ public static class FileHandleScanner
             normalized = normalized.Substring(4);
         else if (normalized.StartsWith("\\\\?\\", StringComparison.Ordinal))
             normalized = normalized.Substring(4);
+
+        // \??\UNC\server\share\file → \\server\share\file
+        if (normalized.StartsWith("UNC\\", StringComparison.OrdinalIgnoreCase))
+            return "\\\\" + normalized.Substring(4);
         else if (normalized.StartsWith("\\Device\\", StringComparison.Ordinal))
         {
             // 设备路径，需要用映射表转换
@@ -449,7 +460,13 @@ public static class FileHandleScanner
 
         try
         {
-            return GetObjectNameWithTimeout(duplicatedHandle, 2000);
+            // 主路径：NtQueryObject(ObjectNameInformation)
+            string? path = GetObjectNameWithTimeout(duplicatedHandle, 2000);
+            if (!string.IsNullOrEmpty(path))
+                return path;
+
+            // 回退路径：GetFileInformationByHandleEx(FileNormalizedNameInfo)
+            return GetFilePathByHandleEx(duplicatedHandle);
         }
         finally
         {
@@ -522,7 +539,42 @@ public static class FileHandleScanner
         }
     }
 
-    private static bool IsFileMatch(string filePath, string targetPath, bool targetIsDirectory)
+    /// <summary>
+    /// 回退方法：通过 GetFileInformationByHandleEx(FileNormalizedNameInfo) 获取文件路径。
+    /// 返回完整规范化路径（如 C:\Users\... 或 \\server\share\...）。
+    /// </summary>
+    private static string? GetFilePathByHandleEx(IntPtr handle)
+    {
+        int bufferSize = 4096;
+        IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+        try
+        {
+            if (NativeMethods.GetFileInformationByHandleEx(
+                handle,
+                NativeMethods.FileNormalizedNameInfo,
+                buffer,
+                (IntPtr)bufferSize))
+            {
+                // FILE_NAME_INFO: uint FileNameLength + wchar FileName[]
+                uint nameLength = (uint)Marshal.ReadInt32(buffer);
+                if (nameLength > 0)
+                {
+                    return Marshal.PtrToStringUni(buffer + 4, (int)(nameLength / 2));
+                }
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    internal static bool IsFileMatch(string filePath, string targetPath, bool targetIsDirectory)
     {
         if (string.IsNullOrEmpty(filePath) || string.IsNullOrEmpty(targetPath))
             return false;

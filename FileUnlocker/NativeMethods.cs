@@ -15,6 +15,7 @@ internal static partial class NativeMethods
 
     public const uint DUPLICATE_SAME_ACCESS = 0x00000002;
     public const uint DUPLICATE_CLOSE_SOURCE = 0x00000001;
+    public const uint PROCESS_VM_READ = 0x0010;
 
     public enum SYSTEM_INFORMATION_CLASS : int
     {
@@ -151,4 +152,53 @@ internal static partial class NativeMethods
         string lpDeviceName,
         StringBuilder lpTargetPath,
         uint ucchMax);
+
+    // --- 虚拟内存枚举相关 ---
+
+    public const uint MEM_COMMIT = 0x1000;
+    public const uint MEM_IMAGE = 0x1000000;
+    public const uint MEM_MAPPED = 0x40000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORY_BASIC_INFORMATION
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr VirtualQueryEx(
+        IntPtr hProcess,
+        IntPtr lpAddress,
+        ref MEMORY_BASIC_INFORMATION lpBuffer,
+        IntPtr dwLength);
+
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtQueryVirtualMemory(
+        IntPtr ProcessHandle,
+        IntPtr BaseAddress,
+        int MemoryInformationClass,
+        IntPtr MemoryInformation,
+        IntPtr MemoryInformationLength,
+        out IntPtr ReturnLength);
+
+    // MemoryMappedFilenameInformation = 2
+    public const int MemoryMappedFilenameInfoClass = 2;
+
+    // --- GetFileInformationByHandleEx 回退路径查询 ---
+
+    public const int FileNormalizedNameInfo = 0x0E;
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileInformationByHandleEx(
+        IntPtr hFile,
+        int FileInformationClass,
+        IntPtr lpFileInformation,
+        IntPtr dwBufferSize);
 }

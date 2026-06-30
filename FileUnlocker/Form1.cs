@@ -118,17 +118,18 @@ public partial class Form1 : Form
         var cancellationToken = _cts.Token;
 
         // 进度回调
+        string scanPhase = "文件句柄";
         var progress = new Progress<ScanProgress>(p =>
         {
             if (p.Total > 0)
             {
                 int percent = Math.Min(100, p.Current * 100 / p.Total);
                 toolStripProgressBar.Value = percent;
-                toolStripStatusLabel.Text = $"正在扫描... {p.Current}/{p.Total} ({percent}%) - {p.CurrentProcessName}";
+                toolStripStatusLabel.Text = $"正在扫描{scanPhase}... {p.Current}/{p.Total} ({percent}%) - {p.CurrentProcessName}";
             }
             else
             {
-                toolStripStatusLabel.Text = $"正在扫描... {p.CurrentProcessName}";
+                toolStripStatusLabel.Text = $"正在扫描{scanPhase}... {p.CurrentProcessName}";
             }
         });
 
@@ -136,10 +137,19 @@ public partial class Form1 : Form
         {
             var results = await Task.Run(() =>
             {
-                Program.Log("后台扫描任务启动");
-                var r = FileHandleScanner.ScanFileHandles(targetPath, cancellationToken, progress);
-                Program.Log($"后台扫描任务完成, 结果数量={r.Count}");
-                return r;
+                Program.Log("后台扫描任务启动 - 第1阶段: 文件句柄扫描");
+                var handleResults = FileHandleScanner.ScanFileHandles(targetPath, cancellationToken, progress);
+                Program.Log($"文件句柄扫描完成, 结果数量={handleResults.Count}");
+
+                scanPhase = "内存映射";
+                Program.Log("后台扫描任务启动 - 第2阶段: 内存映射扫描");
+                var mappedResults = MappedFileScanner.ScanMappedFiles(targetPath, cancellationToken, progress);
+                Program.Log($"内存映射扫描完成, 结果数量={mappedResults.Count}");
+
+                // 合并去重：按 PID 去重，句柄扫描结果优先
+                var merged = MergeResults(handleResults, mappedResults);
+                Program.Log($"合并后总结果数量={merged.Count}");
+                return merged;
             }, cancellationToken);
 
             _currentResults = results;
@@ -165,6 +175,25 @@ public partial class Form1 : Form
             btnUnlockDelete.Enabled = true;
             toolStripProgressBar.Visible = false;
         }
+    }
+
+    /// <summary>
+    /// 合并句柄扫描和内存映射扫描的结果，按 PID 去重，句柄扫描结果优先。
+    /// </summary>
+    private static List<ProcessHandleInfo> MergeResults(
+        List<ProcessHandleInfo> handleResults,
+        List<ProcessHandleInfo> mappedResults)
+    {
+        var merged = new List<ProcessHandleInfo>(handleResults);
+        var seenPids = new HashSet<int>(handleResults.Select(r => r.ProcessId));
+
+        foreach (var mapped in mappedResults)
+        {
+            if (seenPids.Add(mapped.ProcessId))
+                merged.Add(mapped);
+        }
+
+        return merged;
     }
 
     private void UpdateResultList(List<ProcessHandleInfo> results)
